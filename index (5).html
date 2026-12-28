@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BrainRush</title>
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;700&family=Unbounded:wght@700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#080d2b;--card:#141b4d;--purple:#7c3aed;--blue:#1fa2ff}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:radial-gradient(circle at 80% 0,#2b1470,var(--bg) 60%);color:#fff;font:18px Figtree,sans-serif}
+#app{max-width:850px;margin:auto;padding:20px;text-align:center}
+.in{animation:in .35s}@keyframes in{from{opacity:0;transform:scale(.96)}}
+h1,h2,.logo,.pin{font-family:Unbounded,sans-serif}
+.logo{font-size:clamp(26px,8vw,54px);cursor:pointer;margin:12px}.logo svg{width:1em;height:1em;vertical-align:-.1em}
+button,input,select,textarea{font:inherit;border-radius:12px;border:2px solid #39428f;padding:14px;margin:5px}
+input,select,textarea{background:#0d1340;color:#fff;max-width:100%}
+.w{width:100%;margin:5px 0}
+button{background:var(--purple);border:0;color:#fff;font-weight:700;cursor:pointer;transition:transform .15s}
+button:hover{transform:translateY(-2px)}button:disabled{opacity:.45;cursor:default}
+button.b{background:var(--blue);color:#06102e}
+.card{background:var(--card);border-radius:18px;padding:16px;margin:12px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}
+.a{min-height:90px;font-size:22px;margin:0;background:#d6246e}.a:nth-child(2){background:#1769e0}.a:nth-child(3){background:#b86e00}.a:nth-child(4){background:#0d8a5f}
+.sel{outline:5px solid #fff}
+.pin{font-size:clamp(40px,12vw,80px);color:var(--blue);letter-spacing:6px}
+img{max-width:100%;max-height:260px;border-radius:12px}
+.row{display:flex;justify-content:space-between;background:#0d1340;padding:10px 14px;border-radius:10px;margin:5px 0}
+#msg{position:fixed;bottom:10px;left:10px;right:10px;background:#fff;color:#111;padding:12px;border-radius:10px;display:none}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div id="app">BrainRush laden…</div><div id="msg" role="alert"></div>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+// Verbinding via de gratis openbare MQTT-server van EMQX
+const NET='brainrush-astro/',BROKER='wss://broker.emqx.io:8084/mqtt';
+class Peer{
+ constructor(id){
+  this.id=id||'p'+Math.random().toString(36).slice(2,12);this.ev={};this.conns={};
+  const c=this.mq=mqtt.connect(BROKER,{connectTimeout:8000,will:{topic:NET+'gone',payload:this.id,qos:1}});
+  const timer=this.timer=setTimeout(()=>this.emit('error',{type:'geen verbinding met de server'}),10000);
+  let opened=false;
+  c.on('connect',()=>c.subscribe([NET+this.id,NET+'gone'],{qos:1},e=>{if(e||opened)return;opened=true;clearTimeout(timer);this.emit('open',this.id)}));
+  c.on('message',(topic,raw)=>{
+   if(topic==NET+'gone'){const k=this.conns[raw.toString()];if(k){delete this.conns[k.peer];k.open=false;k.emit('close')}return}
+   let m;try{m=JSON.parse(raw)}catch{return}
+   let k=this.conns[m.from];
+   if(m.t=='conn'){k=this.conns[m.from]=new Conn(this,m.from);k.open=true;this.emit('connection',k);k.post('open')}
+   else if(!k)return;
+   else if(m.t=='open'){k.open=true;k.emit('open')}
+   else k.emit('data',m.d);
+  });
+ }
+ on(n,f){this.ev[n]=f}
+ off(n){delete this.ev[n]}
+ emit(n,d){this.ev[n]?.(d)}
+ connect(id){const k=this.conns[id]=new Conn(this,id);k.post('conn');return k}
+ destroy(){clearTimeout(this.timer);this.mq.publish(NET+'gone',this.id,{qos:1});this.ev={};this.mq.end()}
+}
+class Conn{
+ constructor(p,peer){this.p=p;this.peer=peer;this.ev={}}
+ on(n,f){this.ev[n]=f}
+ emit(n,d){this.ev[n]?.(d)}
+ post(t,d){this.p.mq.publish(NET+this.peer,JSON.stringify({from:this.p.id,t,d}),{qos:1})}
+ send(d){this.post('data',d)}
+}
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const val=id=>$('#'+id).value.trim();
+const pic=u=>u&&u.startsWith('data:image/')?`<img src="${esc(u)}" alt="">`:'';
+const LOGO=`<div class="logo" onclick="home()"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="12" fill="#7c3aed"/><path d="M14 2 5 14h6l-1 8 9-12h-6z" fill="#1fa2ff"/></svg> BrainRush</div>`;
+let game,pin,quiz,ed,list={},sel=new Set,lastKey,peer,hostConn,conns={},uid;
+const read=(k,d)=>{try{return JSON.parse(localStorage[k])??d}catch{return d}};
+const write=(k,v)=>{try{localStorage[k]=JSON.stringify(v);return true}catch{toast('Opslaan lukt niet: browseropslag vol of geblokkeerd')}};
+let user=read('bruser','');
+const show=(h,anim=true)=>{$('#app').innerHTML=LOGO+(h.includes('onclick="joinView()"')?'':'<button onclick="back()">← Terug</button>')+`<div class="${anim?'in':''}">${h}</div>`}
+function back(){
+ if($('#app h2')?.textContent=='Quiz maken'){if(confirm('Terug zonder opslaan?'))mine()}
+ else home();
+};
+function toast(t){const m=$('#msg');m.textContent=t;m.style.display='block';setTimeout(()=>m.style.display='none',4000)}
+const fail=e=>toast('Mislukt: '+(e.message||e));
+addEventListener('unhandledrejection',e=>fail(e.reason));
+const member=()=>!!user;
+function home(){
+ if(pin&&!confirm('Game verlaten?'))return;
+ leave();
+ show(`<p>Maak een quiz, deel de code en strijd samen live. Snel en goed antwoorden levert de meeste punten op.</p>
+ <div class="grid"><button onclick="edit()">Create Quiz</button><button class="b" onclick="joinView()">Join Game</button>
+ <button onclick="explore()">Explore Quizzes</button><button onclick="mine()">My Quizzes</button></div>
+ <button onclick="account()">${member()?'Profiel: '+esc(user):'Inloggen / registreren'}</button>`);
+}
+
+// Accounts (op dit apparaat)
+function account(){
+ if(member())return show(`<div class="card"><h2>Profiel</h2><p>${esc(user)}<br>${Object.keys(myQuizzes()).length} eigen quizzen</p><button onclick="user='';write('bruser','');home()">Uitloggen</button></div>`);
+ show(`<div class="card"><h2>Account</h2><p>Accounts en quizzen worden alleen in deze browser bewaard.</p><input id="un" class="w" placeholder="Gebruikersnaam" maxlength="20"><input id="pw" class="w" type="password" placeholder="Wachtwoord"><button class="b" onclick="login(false)">Inloggen</button><button onclick="login(true)">Registreren</button></div>`);
+}
+async function hash(t){if(!crypto.subtle)return btoa(encodeURIComponent(t));return [...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(t)))].join('.')}
+async function login(isNew){
+ const n=val('un'),p=val('pw'),users=read('brusers',{}),k='u:'+n.toLowerCase();
+ if(!n||p.length<4)return toast('Vul een naam en een wachtwoord van minstens 4 tekens in');
+ const h=await hash(p);
+ if(isNew){if(users[k])return toast('Die naam bestaat al');users[k]=h;if(!write('brusers',users))return}
+ else if(users[k]!==h)return toast('Naam of wachtwoord klopt niet');
+ user=n;write('bruser',n);home();
+}
+// Quizzen
+const myQuizzes=()=>read('brq:'+user.toLowerCase(),{});
+function mine(){if(!member())return account();list=myQuizzes();cards('My Quizzes',true)}
+const Q=(t,a,c,type='mc')=>({t,a,c:[c],type,time:20,pts:1000,img:''});
+function explore(){
+ list={demo:{title:'Ruimtequiz',desc:'Een voorbeeldquiz',ownerName:'BrainRush',questions:[Q('Welke planeet staat het dichtst bij de zon?',['Venus','Mercurius','Mars','Aarde'],1),Q('De zon is een ster.',['Waar','Niet waar'],0,'tf'),Q('Welke planeet heeft de grootste ringen?',['Jupiter','Saturnus','Neptunus','Uranus'],1)]},...(user?myQuizzes():{})};
+ cards('Explore Quizzes');
+}
+function cards(title,own){
+ show(`<h2>${title}</h2>`+(Object.entries(list).map(([id,q])=>`<div class="card"><h3>${esc(q.title)}</h3><p>${esc(q.desc)}<br>${q.questions.length} vragen, door ${esc(q.ownerName)}</p><button class="b" onclick="host('${id}')">Start game</button>${own?`<button onclick="edit('${id}')">Aanpassen</button><button onclick="del('${id}')">Verwijderen</button>`:''}</div>`).join('')||'<p>Nog geen quizzen. Maak de eerste via Create Quiz.</p>'));
+}
+function del(id){if(!confirm('Quiz verwijderen?'))return;const q=myQuizzes();delete q[id];write('brq:'+user.toLowerCase(),q);mine()}
+const blank=()=>({t:'',type:'mc',a:['','','',''],c:[0],time:20,pts:1000,img:''});
+function edit(id){
+ if(!member())return account();
+ ed=id?{id,...structuredClone(list[id])}:{id:Date.now().toString(36),title:'',desc:'',questions:[blank()]};
+ editor();
+}
+function editor(){
+ show(`<h2>Quiz maken</h2><input class="w" placeholder="Quiznaam" value="${esc(ed.title)}" oninput="ed.title=this.value" maxlength="80"><textarea class="w" placeholder="Beschrijving" oninput="ed.desc=this.value">${esc(ed.desc)}</textarea><label><input type="checkbox" ${ed.pub?'checked':''} onchange="ed.pub=this.checked"> Openbaar in Explore</label>`+
+ ed.questions.map((q,i)=>{const s=`ed.questions[${i}]`;return `<div class="card"><input class="w" placeholder="Vraag ${i+1}" value="${esc(q.t)}" oninput="${s}.t=this.value">
+ <select onchange="setType(${i},this.value)"><option value="mc">Meerkeuze</option><option value="tf" ${q.type=='tf'?'selected':''}>Waar / niet waar</option></select>
+ <label>Seconden <input type="number" min="5" max="120" value="${q.time}" style="width:90px" oninput="${s}.time=+this.value"></label>
+ <label>Punten <input type="number" min="0" step="100" value="${q.pts}" style="width:110px" oninput="${s}.pts=+this.value"></label>
+ <p>Vink alle juiste antwoorden aan</p>${q.a.map((a,j)=>`<div style="display:flex;align-items:center"><input type="checkbox" ${q.c.includes(j)?'checked':''} onchange="mark(${i},${j},this.checked)"><input style="flex:1;min-width:0" placeholder="Antwoord ${j+1}" value="${esc(a)}" oninput="${s}.a[${j}]=this.value"></div>`).join('')}
+ <p>Afbeelding: <input type="file" accept="image/*" onchange="image(${i},this.files[0])"></p>${pic(q.img)}<button onclick="ed.questions.splice(${i},1);editor()">Vraag verwijderen</button></div>`}).join('')+
+ `<button onclick="ed.questions.push(blank());editor()">Vraag toevoegen</button><button class="b" onclick="save()">Quiz opslaan</button>`,false);
+}
+function setType(i,t){Object.assign(ed.questions[i],{type:t,a:t=='tf'?['Waar','Niet waar']:['','','',''],c:[0]});editor()}
+function mark(i,j,on){const q=ed.questions[i];q.c=on?[...q.c,j]:q.c.filter(x=>x!=j)}
+async function image(i,file){
+ if(!file)return;
+ const b=await createImageBitmap(file),k=Math.min(1,600/Math.max(b.width,b.height)),c=document.createElement('canvas');
+ c.width=b.width*k;c.height=b.height*k;c.getContext('2d').drawImage(b,0,0,c.width,c.height);
+ ed.questions[i].img=c.toDataURL('image/jpeg',.7);editor();
+}
+async function save(){
+ const questions=[];
+ for(const q of ed.questions){
+  const keep=q.a.map((a,j)=>({a:a.trim(),ok:q.c.includes(j)})).filter(x=>x.a);
+  const c=keep.flatMap((x,j)=>x.ok?[j]:[]);
+  if(!q.t.trim()||keep.length<2||!c.length)return toast('Elke vraag heeft tekst, 2 antwoorden en een juist antwoord nodig');
+  questions.push({...q,a:keep.map(x=>x.a),c,time:Math.min(120,Math.max(5,q.time||20)),pts:Math.max(0,q.pts||0)});
+ }
+ if(!ed.title.trim()||!questions.length)return toast('Geef een quiznaam en minstens 1 vraag');
+ const {id,...d}=ed,all=myQuizzes();all[id]={...d,questions,ownerName:user};
+ if(write('brq:'+user.toLowerCase(),all)){toast('Quiz opgeslagen');mine()}
+}
+
+// Multiplayer: de host beheert de game, spelers verbinden via PeerJS
+const PRE='brainrush-astro-';
+function sync(){
+ for(const [id,c] of Object.entries(conns))if(game.players[id]&&c.open){
+  const a=game.answers[game.i]?.[id];
+  c.send({...game,elapsed:Date.now()-game.start,answers:{[game.i]:a?{[id]:a}:{}}});
+ }
+ render();
+}
+function host(id){
+ leave();quiz=list[id];const p=String(Math.floor(100000+Math.random()*900000));
+ show('Game starten…');uid='host';peer=new Peer(PRE+p);
+ peer.on('open',()=>{pin=p;game={host:uid,title:quiz.title,state:'lobby',i:0,n:quiz.questions.length,players:{},answers:{}};sync()});
+ peer.on('error',e=>{if(game)return fail(e.type);show('<div class="card"><p>Geen code gekregen ('+esc(e.type)+'). Open de website in een gewone browser en controleer je internet.</p></div>')});
+ peer.on('connection',c=>{
+  c.on('data',m=>{
+   if(m.join){
+    const name=String(m.join).slice(0,16);
+    if(game.state!='lobby'||Object.values(game.players).some(x=>x.name.toLowerCase()==name.toLowerCase())){c.send({error:'Game al begonnen of nickname bezet'});return}
+    conns[c.peer]=c;game.players[c.peer]={name,score:0,good:0,bad:0};sync();
+   }else if(game.players[c.peer]&&game.state=='question'&&m.i===game.i&&Array.isArray(m.c)){
+    const a=game.answers[game.i]??={};if(!a[c.peer]){a[c.peer]={c:[...new Set(m.c)],at:Date.now()};sync()}
+   }
+  });
+  c.on('close',()=>{if(game?.players[c.peer]){delete conns[c.peer];delete game.players[c.peer];sync()}});
+ });
+}
+function ask(i){
+ const q=quiz.questions[i];
+ Object.assign(game,{state:'question',i,correct:null,start:Date.now(),q:{t:q.t,a:q.a,img:q.img||'',time:q.time,multi:q.c.length>1}});sync();
+}
+function reveal(){
+ if(game.state!='question')return;
+ const q=quiz.questions[game.i],ans=game.answers[game.i]||{};
+ for(const [u,p] of Object.entries(game.players)){
+  const a=ans[u],ok=a&&a.c.length==q.c.length&&a.c.every(x=>q.c.includes(x));
+  p.gain=ok?Math.round(q.pts*(1-Math.min(1,(a.at-game.start)/(q.time*1000))/2)):0;
+  p.score+=p.gain;ok?p.good++:p.bad++;
+ }
+ game.state='reveal';game.correct=q.c;sync();
+}
+function next(){if(game.i+1<game.n)ask(game.i+1);else{game.state='end';sync()}}
+function again(){for(const p of Object.values(game.players))Object.assign(p,{score:0,good:0,bad:0});Object.assign(game,{state:'lobby',i:0,answers:{}});lastKey='';sync()}
+function joinView(){show(`<div class="card"><h2>Join Game</h2><input id="code" class="w" inputmode="numeric" maxlength="6" placeholder="Gamecode"><input id="nick" class="w" maxlength="16" placeholder="Nickname"><button class="b w" onclick="join()">Meedoen</button></div>`)}
+function join(){
+ const p=val('code'),name=val('nick');
+ if(!/^\d{6}$/.test(p)||!name)return toast('Vul een code van 6 cijfers en een nickname in');
+ leave();show('Verbinden…');peer=new Peer();
+ const stop=t=>{toast(t);leave();home()};
+ const timer=setTimeout(()=>{if(!game)stop('Verbinden mislukt. Controleer de code en je internet.')},15000);
+ peer.on('error',e=>{clearTimeout(timer);stop(e.type=='peer-unavailable'?'Deze game bestaat niet':'Verbindingsfout: '+e.type)});
+ peer.on('open',id=>{
+  uid=id;hostConn=peer.connect(PRE+p,{reliable:true});
+  hostConn.on('open',()=>hostConn.send({join:name}));
+  hostConn.on('data',g=>{clearTimeout(timer);if(g.error)return stop(g.error);pin=p;g.start=Date.now()-g.elapsed;game=g;render()});
+  hostConn.on('close',()=>{if(peer)stop('De host is weg')});
+ });
+}
+function answer(j){
+ if(game.q.multi){sel.has(j)?sel.delete(j):sel.add(j);return render()}
+ sel=new Set([j]);send();
+}
+function send(){if(sel.size)hostConn.send({i:game.i,c:[...sel]})}
+function leave(){const p=peer;peer=pin=game=hostConn=null;conns={};lastKey='';if(p){p.off('error');p.destroy()}}
+addEventListener('beforeunload',e=>{if(game)e.preventDefault()});
+const left=()=>Math.max(0,Math.ceil(game.q.time-(Date.now()-game.start)/1000));
+const board=(ps,n=99)=>ps.slice(0,n).map((p,i)=>`<div class="row"><span>${['🥇','🥈','🥉'][i]||i+1+'.'} ${esc(p.name)}</span><b>${p.score}</b></div>`).join('');
+function render(){
+ const g=game,isHost=g.host==uid,ps=Object.entries(g.players||{}).map(([id,p])=>({id,...p})).sort((a,b)=>b.score-a.score);
+ const mineP=g.players?.[uid],ans=g.answers?.[g.i]||{},key=g.state+g.i,fresh=key!=lastKey;
+ if(fresh){sel=new Set;lastKey=key}
+ let h='';
+ if(g.state=='lobby')h=`<h2>${esc(g.title)}</h2><p>Gamecode</p><div class="pin">${pin}</div><p>${ps.length} speler(s)</p><div class="grid">${ps.map(p=>`<div class="card">${esc(p.name)}</div>`).join('')}</div>`+(isHost?`<button class="b w" ${ps.length?'':'disabled'} onclick="ask(0)">▶ Begin de game</button>${ps.length?'':'<p>De knop werkt zodra er minstens 1 speler meedoet.</p>'}`:'<p>Wachten op de host…</p>');
+ else if(g.state=='question'){
+  const done=!isHost&&ans[uid];
+  h=`<p>Vraag ${g.i+1}/${g.n}</p><div class="pin" id="timer">${left()}</div><h2>${esc(g.q.t)}</h2>${pic(g.q.img)}`;
+  h+=done?'<p>Antwoord verstuurd. Wachten op de rest…</p>':`<div class="grid">${g.q.a.map((a,j)=>`<button class="a ${sel.has(j)?'sel':''}" ${isHost?'':`onclick="answer(${j})"`}>${esc(a)}</button>`).join('')}</div>`;
+  if(!isHost&&!done&&g.q.multi)h+='<p>Kies alle juiste antwoorden</p><button class="b w" onclick="send()">Verstuur</button>';
+  if(isHost)h+=`<p>${Object.keys(ans).length}/${ps.length} antwoorden</p><button onclick="reveal()">Stop vraag</button>`;
+ }else if(g.state=='reveal'){
+  h=`<h2>${esc(g.q.t)}</h2><p>Juist: <b>${g.correct.map(j=>esc(g.q.a[j])).join(', ')}</b></p>`+(mineP?`<div class="card"><h2>${mineP.gain?'Goed! +'+mineP.gain:'Helaas'}</h2></div>`:'')+`<h3>Tussenstand</h3>${board(ps)}`+(isHost?`<button class="b w" onclick="next()">${g.i+1<g.n?'Volgende vraag':'Eindstand'}</button>`:'');
+ }else h=`<h2>🏆 ${esc(ps[0]?.name)} wint!</h2><div class="card"><h3>Top 3</h3>${board(ps,3)}</div>`+(mineP?`<div class="card">Jouw score: <b>${mineP.score}</b><br>${mineP.good} goed, ${mineP.bad} fout</div>`:'')+`<h3>Eindranglijst</h3>${board(ps)}`+(isHost?'<button class="b w" onclick="again()">Opnieuw spelen</button>':'<p>Blijf hier als de host opnieuw wil spelen.</p>')+'<button onclick="home()">Home</button>';
+ if(isHost&&(g.state=='question'||g.state=='reveal')){
+  h+='<div class="card"><h3>Antwoorden</h3>'+g.q.a.map((a,j)=>`<div class="row"><span>${esc(a)}</span><b>${Object.values(ans).filter(x=>x.c.includes(j)).length}x</b></div>`).join('')+'<h3>Per speler</h3>'+ps.map(p=>{const x=ans[p.id];const mark=g.state=='reveal'?(p.gain?'✅ ':'❌ '):'';return `<div class="row"><span>${mark}${esc(p.name)}</span><b>${x?x.c.map(j=>esc(g.q.a[j])).join(', ')+' ('+((x.at-g.start)/1000).toFixed(1)+' s)':'nog niets'}</b></div>`}).join('')+'</div>';
+ }
+ if(isHost&&g.state=='end')h+='<div class="card"><h3>Statistieken</h3>'+ps.map(p=>`<div class="row"><span>${esc(p.name)}</span><b>${p.good} goed, ${p.bad} fout</b></div>`).join('')+'</div>';
+ show(h,fresh);
+}
+setInterval(()=>{
+ if(game?.state!='question')return;
+ const t=$('#timer');if(t)t.textContent=left();
+ if(game.host==uid){
+  const count=Object.keys(game.answers?.[game.i]||{}).length;
+  if(!left()||count>=Object.keys(game.players||{}).length)reveal();
+ }
+},300);
+
+if(window.mqtt)home();else show('Geen internet: de verbinding kon niet laden.');
+</script>
+</body>
+</html>
